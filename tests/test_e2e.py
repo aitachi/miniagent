@@ -84,7 +84,7 @@ class TestE2ECancel(E2ECase):
         ])
 
         def factory(wd, **kw):
-            kw.pop("ledger", None)
+            kw.pop("ledger", None); kw.pop("llm", None)
             web_after = (kw.pop("on_event", None) or {}).get("after_tool")
 
             def after(p):
@@ -122,7 +122,7 @@ class TestE2ERestartRecovery(E2ECase):
         seen = []
 
         def factory(wd, **kw):
-            kw.pop("ledger", None)
+            kw.pop("ledger", None); kw.pop("llm", None)
             return Agent(wd, llm=FakeLLM([
                 tc_resp([tc("t1", "write_file",
                             {"path": "note.txt", "content": "第一轮产物"})]),
@@ -156,7 +156,7 @@ class TestE2ERestartRecovery(E2ECase):
         n_before = len(seen)
 
         def factory2(wd, **kw):
-            kw.pop("ledger", None)
+            kw.pop("ledger", None); kw.pop("llm", None)
             return Agent(wd, llm=FakeLLM([text_resp("第二轮完成")],
                                          seen=seen), **kw)
 
@@ -277,7 +277,7 @@ class TestE2EMultiUserConcurrency(E2ECase):
         seen = []
 
         def factory(wd, **kw):
-            kw.pop("ledger", None)
+            kw.pop("ledger", None); kw.pop("llm", None)
             return Agent(wd, llm=FakeLLM([
                 tc_resp([tc("t1", "memory_search", {"keyword": "x"})]),
                 text_resp("按指导继续"),
@@ -299,7 +299,7 @@ class TestE2EMultiUserConcurrency(E2ECase):
         agent_holder = {}
 
         def factory2(wd, **kw):
-            kw.pop("ledger", None)
+            kw.pop("ledger", None); kw.pop("llm", None)
             agent = Agent(wd, llm=FakeLLM([
                 tc_resp([tc("t1", "memory_search", {"keyword": "x"})]),
                 text_resp("按指导继续"),

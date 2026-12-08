@@ -34,6 +34,11 @@ from . import identity as _identity
 from .changes import ChangeTracker
 from .loop import Agent
 from .runstate import CancelToken, Steer
+
+# 压测模式：MINIAGENT_LOADTEST=1 → 用确定性 LoadTestLLM（不触网不耗 token）
+_LOADTEST = os.environ.get("MINIAGENT_LOADTEST", "0") == "1"
+if _LOADTEST:
+    from .loadtest import LoadTestLLM
 from .store import Store
 from .telemetry import TaskLedger
 
@@ -53,7 +58,7 @@ _STREAM = os.environ.get("MINIAGENT_LLM_STREAM", "1") != "0"
 
 
 def _sched_on_start(job) -> None:
-    _STORE.update_run_status(job.run_id, "running")
+    _STORE.mark_running_if_active(job.run_id)   # F2：cancelling 不被覆盖
     _STORE.record_event(job.run_id, "run.started", user=job.user,
                         session_id=job.session_id)
 
@@ -143,6 +148,7 @@ def _get_or_create_agent(sid: str, workdir: str, transcript: str,
         return agent
     agent = Agent(workdir, permission_mode="auto",
                   tool_policy=_identity.ToolPolicy(user),
+                  llm=LoadTestLLM() if _LOADTEST else None,
                   transcript_path=transcript if (
                       transcript and os.path.exists(transcript)) else None)
     with _SESSION_AGENTS_LOCK:
@@ -156,7 +162,8 @@ def run_task_ex(run: WebRun) -> None:
     H02：会话续聊复用 workdir 与 transcript；写操作逐条登记核对队列，
     正常结束批量确认、中断/取消保持 open 待人工核对。
     """
-    run.status = "running"
+    if run.status != "cancelling":   # F2：排队期取消的任务启动时保持 cancelling
+        run.status = "running"
     tool_names: list[str] = []
     bash_calls: list[dict] = []
     ledger = TaskLedger()   # H05：任务级预算与用量/耗时分解
@@ -188,6 +195,7 @@ def run_task_ex(run: WebRun) -> None:
                       tool_policy=_identity.ToolPolicy(
                           run.user_ref or _identity.LOCAL_USER),
                       ledger=ledger,
+                      llm=LoadTestLLM() if _LOADTEST else None,
                       on_event={"after_tool": ev_after_tool})
     if _STREAM:   # M02：流式（文本增量 + 流中取消）
         agent.use_stream = True
@@ -482,6 +490,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True,
                                     "events": _AUDIT.tail(limit=100,
                                                           user=user.name)})
+        if self.path == "/api/stats":
+            user = self._user()
+            if not user.is_local and "admin" not in user.roles:
+                return self._json(403, {"ok": False, "error": "仅管理员可看统计"})
+            return self._json(200, {"ok": True, "store": _STORE.stats(),
+                                    "scheduler": _SCHED.snapshot(),
+                                    "runs_in_memory": len(_RUNS),
+                                    "sessions_cached": len(_SESSION_AGENTS)})
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
     def do_POST(self) -> None:
@@ -509,15 +525,10 @@ class Handler(BaseHTTPRequestHandler):
         if _USERS and user.name == "unknown":
             return self._json(401, {"ok": False,
                                     "error": "服务已启用用户表，请提供有效的 X-User/X-Token"})
-        # H02 幂等：同一 request_id 重复提交 → 返回既有运行，不再新建
+        # H02 幂等：同一 request_id 重复提交 → 返回既有运行（原子判定在
+        # create_run 内的库锁下完成，并发重放不会产生第二行/第二次执行）
         request_id = str(payload.get("request_id")
                          or self.headers.get("Idempotency-Key") or "").strip()[:64]
-        if request_id:
-            existing = _STORE.find_run_by_request(request_id, user.name)
-            if existing:
-                return self._json(200, {"ok": True, "duplicate": True,
-                                        "run_id": existing["id"],
-                                        "status": existing["status"]})
         # H02 会话：原 ID 续聊（复用 workdir 与 transcript），归属校验
         session_id = str(payload.get("session_id") or "").strip()
         wd = None
@@ -533,6 +544,9 @@ class Handler(BaseHTTPRequestHandler):
                                       action="resume_session", run_id=session_id)
                         return self._json(403, {"ok": False,
                                                 "error": "该会话不属于当前用户"})
+                    if entry.get("status") == "archived":
+                        return self._json(409, {"ok": False,
+                                                "error": "会话已归档，请开新会话"})
                     wd = entry["workdir"]
                     turn = int(entry.get("turn") or 0) + 1
         try:
@@ -540,7 +554,12 @@ class Handler(BaseHTTPRequestHandler):
                 wd = _new_workdir()
             run_id = uuid.uuid4().hex[:12]
             sid = session_id or ""
-            _STORE.create_run(run_id, sid, request_id, user.name, wd, text)
+            how, created = _STORE.create_run(run_id, sid, request_id,
+                                             user.name, wd, text)
+            if how == "duplicate":
+                return self._json(200, {"ok": True, "duplicate": True,
+                                        "run_id": created["id"],
+                                        "status": created["status"]})
             run = WebRun(run_id, wd, text, user.name, user_ref=user,
                          session_id=sid, request_id=request_id)
             with _RUNS_LOCK:
@@ -682,6 +701,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     port = int(os.environ.get("MINIAGENT_WEB_PORT", "19120"))
     os.makedirs(WEB_ROOT, exist_ok=True)
+    _STORE.cleanup_events(ttl_days=7)          # F8：事件账本保留期
     orphans = _STORE.recover_interrupted()   # H02：重启恢复中断运行
     if orphans:
         print(f"[web] 重启恢复：{len(orphans)} 个中断运行已标记 interrupted，"
