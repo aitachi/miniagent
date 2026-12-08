@@ -134,6 +134,30 @@ flowchart LR
 
 重启恢复三件套:`store.py` 在服务启动时把崩溃遗留的活跃运行标记 `interrupted`(结果未知),其已登记写操作保持 open 进入核对队列;`sessions` 表保存 会话→workdir→最新 transcript 映射,续聊时用 transcript 重建 Agent;`request_id`(body 或 `Idempotency-Key` 头)保证重复提交只生成一次运行。验收:`tests/test_e2e.py::TestE2ERestartRecovery / TestE2EInterruptedWrites`。
 
+## 专有模块 · Session & Concurrency Infrastructure(让 Agent 稳定运行)
+
+> **多用户 · 多会话 · 并发 · 调度 · 持久化** —— 把单用户本地 Agent 变成多用户服务端系统所必需的一整套基础设施。本节为该模块的设计总览与测试证据汇总;架构图与机制深剖见下文专章。
+
+| 层 | 问题 | 机制 |
+|---|---|---|
+| 多用户隔离 | 100 个用户同时用,互不可见 | 用户表(角色/令牌) + 会话按归属校验(越权 403+审计) + 每用户活跃 Run 上限(429) |
+| 多会话隔离 | 同一用户多个会话并行 | 四级对象严格分离(user/session/run/Agent 实例),transcript/workdir/记忆各持一份 |
+| 并发调度 | 忙时不全拒、不互相挤占 | 调度器 + FIFO 有界队列 + Worker 池;每会话仅 1 个活跃 Root Run(409 per_session);四层限流(全局/用户/会话/LLM RPM) |
+| 运行中控制 | 任务跑起来还能不能管 | 协作式取消(三检查点) + Steer 指导通道 + Deadline;五事件入事件账本,断线可回放 |
+| 持久化 | 重启/重复提交/并发写不乱 | SQLite 会话(乐观锁)/运行/事件/写核对;request_id 幂等;JSONL transcript 重放恢复续聊 |
+
+**测试证据**(并发实现与姊妹仓 CarAgent 同步;100 用户压测在 CarAgent 部署上执行,共用同一 harness 内核):
+
+| 验证 | 结果 | 证据 |
+|---|---|---|
+| 回归测试 | 本仓 **116/116** 全绿(含调度/限流/steer/乐观锁/幂等原子判定专项) | `tests/` |
+| 审计驱动修复 F1–F8 | 并发双提交竞态/取消态覆盖/归档会话拒续聊/限流器加锁/WAL/重启轮次连续/幂等原子判定/事件 TTL,每项配独立回归 | 提交 `a626b58` |
+| 云端 100 用户压测 | done 68/cancelled 7/queue_full 25;成功吞吐 **5.75 task/s**;幂等重放 12/12;取消 7/7;114 请求逐项对账 | CarAgent 仓 `loadtest/evidence_20261209/` |
+| 本地 100 用户复测 | 90 成功/10 取消/20 二发成功;120 请求全部对账 | CarAgent 仓 `loadtest/evidence_rl_preflight/` |
+| 同会话并发实测 | 同会话四请求并发:1 受理 + 3×409;五轮连续受理覆盖运行中取消/排队取消/原号重放/新号续办,执行区间零重叠 | CarAgent 仓 `loadtest/multiturn.py` |
+
+> 边界:面向单进程多线程;多实例分布式锁(Redis/fencing token)与跨机队列为下一阶段演化。
+
 ## 多用户会话与并发(Session & Concurrency)
 
 从单用户本地 Agent 发展为多用户服务端系统时,这是两个必须独立设计的基础设施问题。本节回答:harness 里**谁和谁并发、怎么隔离、怎么不冲突**。
@@ -366,7 +390,7 @@ python -m miniagent --acp
 # Web 表面层(运行/取消/续聊/幂等/流式/审计/核对队列)
 python -m miniagent.web
 
-# 测试(90 个离线模块测试 + 4 个端到端回归,FakeLLM/Mock 不触网)
+# 测试(116 项全量回归,FakeLLM/Mock 不触网)
 python tests/test_all.py
 python tests/test_e2e.py
 
@@ -465,7 +489,7 @@ miniagent/          # 22 个模块,每个 = 一个文件 = 一个最小设计
 docs/               # 完整报告 PDF + 工程问答 PDF
 skills/             # 内置技能(commit / py-test)
 hooks.d/            # 示例进程外 hook
-tests/              # 90 个离线模块测试 + 4 个端到端回归 + 假 MCP 服务
+tests/              # 116 项全量回归(含调度/限流/steer/幂等专项)+ 假 MCP 服务
 report/             # 报告源文件(XeLaTeX + HTML)
 ```
 
