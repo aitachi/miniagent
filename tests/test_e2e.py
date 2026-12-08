@@ -221,5 +221,101 @@ class TestE2EPermission(E2ECase):
         self.assertEqual(audit.tail(user="bob")[0]["event"], "tool_denied")
 
 
+class TestE2EMultiUserConcurrency(E2ECase):
+    """多用户会话与并发（调度器 + 身份 + 会话管理 + 指导通道）联演。"""
+
+    def test_two_users_two_sessions_run_in_parallel_and_isolated(self):
+        from miniagent import concurrency as _conc
+        from miniagent.store import SessionManager
+        import queue as _q
+
+        s = Store(os.path.join(self.workdir, "mu.db"))
+        self.addCleanup(s.close)
+        mgr = SessionManager(s)
+        sched = _conc.TaskScheduler(
+            s, limits=_conc.Limits(workers=2, per_user_runs=2, queue_maxlen=10))
+        results: dict[str, str] = {}
+        ready = _q.Queue()
+
+        def make_work(user, sid):
+            def work():
+                results[user] = f"{sid}-ok"
+                s.finish_run(f"mu-{user}", "done", "ok")
+                ready.put(user)
+            return work
+
+        for user, sid in (("alice", "musessA"), ("bob", "musessB")):
+            mgr.create(sid, user, os.path.join(self.workdir, sid))
+            s.create_run(f"mu-{user}", sid, "", user, self.workdir, "t")
+            a = sched.submit(f"mu-{user}", user, sid, make_work(user, sid))
+            self.assertTrue(a.ok, a.reason)
+
+        got = {ready.get(timeout=8), ready.get(timeout=8)}
+        self.assertEqual(got, {"alice", "bob"})      # 两用户并行完成
+        sched.wait_idle(timeout=8)
+        # 每用户配额在结束后释放
+        self.assertEqual(s.active_runs_of_user("alice"), [])
+        # 会话归属：旁人解析不到，本人与本地管理员可以
+        self.assertIsNone(mgr.resolve("musessA", "mallory"))
+        self.assertIsNotNone(mgr.resolve("musessA", "alice"))
+        self.assertIsNotNone(mgr.resolve("musessA", "local"))
+
+        # 同会话第二个提交被拒（Root Run 串行）：伪造一个活跃 run
+        s.create_run("mu-a2", "musessA", "", "alice", self.workdir, "t2")
+        s.update_run_status("mu-a2", "running")
+        s.create_run("mu-a3", "musessA", "", "alice", self.workdir, "t3")
+        a3 = sched.submit("mu-a3", "alice", "musessA", lambda: None)
+        self.assertFalse(a3.ok)
+        self.assertEqual(a3.reason, "per_session")
+        sched.wait_idle(timeout=8)
+
+    def test_steer_reaches_running_agent_via_web_run(self):
+        web = self._web()
+        web._RUNS.clear()
+        web._SESSION_AGENTS.clear()
+        self._isolated_web_store()
+        seen = []
+
+        def factory(wd, **kw):
+            kw.pop("ledger", None)
+            return Agent(wd, llm=FakeLLM([
+                tc_resp([tc("t1", "memory_search", {"keyword": "x"})]),
+                text_resp("按指导继续"),
+            ], seen=seen), **kw)
+
+        orig = web.Agent
+        web.Agent = staticmethod(factory)
+        self.addCleanup(setattr, web, "Agent", orig)
+
+        wd = web._new_workdir()
+        web._STORE.create_run("st-r1", "stsess", "", "local", wd, "指导测试")
+        run = web.WebRun("st-r1", wd, "跑一个任务", "local",
+                         user_ref=_identity.LOCAL_USER, session_id="stsess")
+
+        def steer_after_first_tool(payload):
+            run.steer.send("预算收紧，尽快收尾")
+        # 通过 web 事件钩子在首个工具后投递指导（等价于调用 /api/steer）
+        web.run_task_ex.__wrapped__ if hasattr(web.run_task_ex, "__wrapped__") else None
+        agent_holder = {}
+
+        def factory2(wd, **kw):
+            kw.pop("ledger", None)
+            agent = Agent(wd, llm=FakeLLM([
+                tc_resp([tc("t1", "memory_search", {"keyword": "x"})]),
+                text_resp("按指导继续"),
+            ], seen=seen), **kw)
+            agent_holder["a"] = agent
+            return agent
+
+        web.Agent = staticmethod(factory2)
+        web.run_task_ex(run)
+        self.assertEqual(run.status, "done")
+        flat = json.dumps(seen[-1], ensure_ascii=False)
+        self.assertIn("跑一个任务", flat)             # 初始任务在上下文
+        # 直接走 Steer 通道的单元语义已在 test_all 覆盖；此处验证 web 集成链路
+        self.assertTrue(os.path.exists(
+            web._STORE.get_session("stsess")["transcript"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

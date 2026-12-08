@@ -29,10 +29,11 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import concurrency as _concurrency
 from . import identity as _identity
 from .changes import ChangeTracker
 from .loop import Agent
-from .runstate import CancelToken
+from .runstate import CancelToken, Steer
 from .store import Store
 from .telemetry import TaskLedger
 
@@ -42,13 +43,30 @@ WEB_ROOT = os.path.realpath(
     os.environ.get("MINIAGENT_WEB_ROOT",
                    os.path.join(tempfile.gettempdir(), "miniagent_web")))
 
-_sem = threading.Semaphore(MAX_CONCURRENT)
+_sem = threading.Semaphore(MAX_CONCURRENT)   # 旧同步接口 /api/query 专用
 
 _USERS = _identity.parse_users(os.environ.get("MINIAGENT_WEB_USERS", ""))
 _AUDIT = _identity.AuditLog(os.path.join(WEB_ROOT, "audit.jsonl"))
 _STORE = Store(os.path.join(WEB_ROOT, "state.db"))
 # M02：web 默认启用流式（provider 不支持时 llm.stream 自动降级非流式）
 _STREAM = os.environ.get("MINIAGENT_LLM_STREAM", "1") != "0"
+
+
+def _sched_on_start(job) -> None:
+    _STORE.update_run_status(job.run_id, "running")
+    _STORE.record_event(job.run_id, "run.started", user=job.user,
+                        session_id=job.session_id)
+
+
+def _sched_on_end(job) -> None:
+    row = _STORE.get_run(job.run_id)
+    _STORE.record_event(job.run_id, "run.finished",
+                        status=(row or {}).get("status", "?"))
+
+
+# 多任务并发：调度器 + 队列 + Worker 池 + 分层限流（并发管理层）
+_SCHED = _concurrency.TaskScheduler(
+    _STORE, on_start=_sched_on_start, on_end=_sched_on_end)
 
 
 # ---- 运行注册表：run_id -> WebRun（取消令牌 + 终态）----
@@ -78,7 +96,8 @@ class WebRun:
         self.request_id = request_id
         self.cancel = CancelToken(deadline_s=float(
             os.environ.get("MINIAGENT_WEB_RUN_DEADLINE", "0") or 0) or None)
-        self.status = "pending"
+        self.steer = Steer()          # 指导通道：运行中投递，不打断 turn
+        self.status = "queued"
         self.result = ""
         self.error = ""
         self.usage: dict = {}
@@ -174,7 +193,7 @@ def run_task_ex(run: WebRun) -> None:
         agent.use_stream = True
         agent.on_delta = run.push_delta
     try:
-        result = agent.run(run.text, cancel=run.cancel)
+        result = agent.run(run.text, cancel=run.cancel, steer=run.steer)
         run.result = result
         run.usage = dict(agent.usage)
         run.tools = tool_names
@@ -284,7 +303,8 @@ function poll(){
       const r=await fetch('/api/run/'+runId,{headers:headers()});
       const d=await r.json();
       const st=document.getElementById('st');
-      if(st)st.textContent='运行中 · '+d.elapsed+'s'+(d.tools?(' · 已调用 '+d.tools.length+' 次工具'):'');
+      if(st)st.textContent=(d.status==='queued'?('排队中 · 前方 '+Math.max(0,d.queued_ahead||0)+' 个任务'):
+        ('运行中 · '+d.elapsed+'s'+(d.tools?(' · 已调用 '+d.tools.length+' 次工具'):'')));
       if(d.status==='done'||d.status==='error'||d.status==='cancelled'){
         clearInterval(timer); clearInterval(tailTimer); render(d); reset();
       }
@@ -369,6 +389,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path in ("/", "/index.html"):
             return self._send(200, FORM)
+        route0 = self.path.split("?")[0]
+        if route0.startswith("/api/run/") and route0.endswith("/events"):
+            run_id = route0[len("/api/run/"):-len("/events")]
+            user = self._user()
+            with _RUNS_LOCK:
+                run = _RUNS.get(run_id)
+            owner = run.user if run is not None else                 (_STORE.get_run(run_id) or {}).get("user")
+            if owner is None:
+                return self._json(404, {"ok": False, "error": "run_id 不存在"})
+            if not user.is_local and owner != user.name:
+                return self._json(403, {"ok": False, "error": "无权访问该任务"})
+            return self._json(200, {"ok": True,
+                                    "events": _STORE.list_events(run_id)})
         if self.path.startswith("/api/run/"):
             tail_match = re.fullmatch(r"/api/run/([0-9a-f]+)/tail(?:\?from=(\d+))?",
                                       self.path)
@@ -408,11 +441,30 @@ class Handler(BaseHTTPRequestHandler):
                                     "user": stored["user"],
                                     "session_id": stored["session_id"],
                                     "usage": json.loads(stored["usage_json"] or "{}")})
-        if self.path == "/api/sessions":
+        if self.path.split("?")[0] == "/api/sessions":
             user = self._user()
             return self._json(200, {"ok": True,
                                     "sessions": _STORE.list_sessions(
-                                        user=user.name)})
+                                        user=user.name, status="active")})
+        if self.path.split("?")[0] == "/api/queue":
+            user = self._user()
+            if not user.is_local and "admin" not in user.roles:
+                return self._json(403, {"ok": False, "error": "仅管理员可看全局队列"})
+            return self._json(200, {"ok": True, "scheduler": _SCHED.snapshot()})
+        if self.path.split("?")[0].startswith("/api/run/") and \
+                self.path.split("?")[0].endswith("/events"):
+            run_id = self.path.split("?")[0][len("/api/run/"):-len("/events")]
+            user = self._user()
+            with _RUNS_LOCK:
+                run = _RUNS.get(run_id)
+            owner = run.user if run is not None else \
+                (self._STORE.get_run(run_id) or {}).get("user")
+            if owner is None:
+                return self._json(404, {"ok": False, "error": "run_id 不存在"})
+            if not user.is_local and owner != user.name:
+                return self._json(403, {"ok": False, "error": "无权访问该任务"})
+            return self._json(200, {"ok": True,
+                                    "events": _STORE.list_events(run_id)})
         if self.path == "/api/writes":
             user = self._user()
             if not user.is_local and "admin" not in user.roles:
@@ -433,13 +485,16 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
     def do_POST(self) -> None:
-        if self.path == "/api/run":
+        route = self.path.split("?")[0]
+        if route == "/api/run":
             return self._handle_run()
-        if self.path.startswith("/api/cancel/"):
-            return self._handle_cancel(self.path[len("/api/cancel/"):])
-        if self.path.startswith("/api/writes/"):
-            return self._handle_resolve_write(self.path[len("/api/writes/"):])
-        if self.path == "/api/query":
+        if route.startswith("/api/cancel/"):
+            return self._handle_cancel(route[len("/api/cancel/"):])
+        if route.startswith("/api/steer/"):
+            return self._handle_steer(route[len("/api/steer/"):])
+        if route.startswith("/api/writes/"):
+            return self._handle_resolve_write(route[len("/api/writes/"):])
+        if route == "/api/query":
             return self._handle_query()
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
@@ -463,7 +518,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "duplicate": True,
                                         "run_id": existing["id"],
                                         "status": existing["status"]})
-        # H02 会话：原 ID 续聊（复用 workdir 与 transcript），归属校验 + 串行
+        # H02 会话：原 ID 续聊（复用 workdir 与 transcript），归属校验
         session_id = str(payload.get("session_id") or "").strip()
         wd = None
         turn = 1
@@ -478,47 +533,80 @@ class Handler(BaseHTTPRequestHandler):
                                       action="resume_session", run_id=session_id)
                         return self._json(403, {"ok": False,
                                                 "error": "该会话不属于当前用户"})
-                    active = _STORE.active_run_of_session(session_id)
-                    if active:
-                        return self._json(409, {"ok": False,
-                                                "error": "该会话有任务运行中，请等待完成（同会话写操作串行）"})
                     wd = entry["workdir"]
                     turn = int(entry.get("turn") or 0) + 1
-        if not _sem.acquire(blocking=False):
-            return self._json(429, {"ok": False,
-                                    "error": "当前有任务在运行，请稍后重试（并发闸=1）"})
         try:
             if wd is None:
                 wd = _new_workdir()
             run_id = uuid.uuid4().hex[:12]
             sid = session_id or ""
-            how, _ = _STORE.create_run(run_id, sid, request_id, user.name,
-                                       wd, text)
+            _STORE.create_run(run_id, sid, request_id, user.name, wd, text)
             run = WebRun(run_id, wd, text, user.name, user_ref=user,
                          session_id=sid, request_id=request_id)
-
-            def work() -> None:
-                try:
-                    run_task_ex(run)
-                finally:
-                    # H01：并发名额在任务真实结束（含取消收尾）后才释放
-                    _sem.release()
-
             with _RUNS_LOCK:
                 _RUNS[run_id] = run
             if not sid:
                 sid = uuid.uuid4().hex[:12]
                 _STORE.upsert_session(sid, user.name, wd, "", 1)
                 run.session_id = sid
-            threading.Thread(target=work, daemon=True).start()
+
+            # 多任务并发：经调度器准入（每会话串行/每用户上限/队列有界）
+            admission = _SCHED.submit(run_id, user.name, sid,
+                                      work=lambda: run_task_ex(run))
+            if not admission.ok:
+                _STORE.update_run_status(run_id, "rejected")
+                _STORE.record_event(run_id, "run.rejected",
+                                    reason=admission.reason)
+                code = {"per_session": 409, "per_user": 429,
+                        "queue_full": 503}.get(admission.reason, 429)
+                return self._json(code, {"ok": False, "error": admission.detail,
+                                         "reason": admission.reason})
+            _STORE.record_event(run_id, "run.queued", user=user.name,
+                                session_id=sid, queued_ahead=admission.queued_ahead)
             _AUDIT.append("run_start", user=user.name, run_id=run_id,
                           roles=sorted(user.roles), text_len=len(text),
-                          session_id=sid, turn=turn)
+                          session_id=sid, turn=turn,
+                          status=admission.status)
             self._json(200, {"ok": True, "run_id": run_id, "workdir": wd,
-                             "session_id": sid, "turn": turn})
+                             "session_id": sid, "turn": turn,
+                             "status": admission.status,
+                             "queued_ahead": admission.queued_ahead})
         except Exception as e:
-            _sem.release()
             self._json(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+
+    def _handle_steer(self, run_id: str) -> None:
+        """指导通道：向运行中任务投递用户指导——不打断 turn，下一个检查点生效。
+
+        语义区分：排队中(run 还没启动)不接受 steer（等它开始）；
+        已结束的任务返回 409 提示开新 turn。与「停止」(cancel) 互补。
+        """
+        user = self._user()
+        with _RUNS_LOCK:
+            run = _RUNS.get(run_id)
+        if run is None:
+            stored = _STORE.get_run(run_id)
+            if stored is None:
+                return self._json(404, {"ok": False, "error": "run_id 不存在"})
+            if not user.is_local and stored["user"] != user.name:
+                return self._json(403, {"ok": False, "error": "无权操作该任务"})
+            return self._json(409, {"ok": False,
+                                    "error": "任务已不在内存（可能已结束或服务重启）"})
+        if not user.is_local and run.user != user.name:
+            _AUDIT.append("access_denied", user=user.name, action="steer", run_id=run_id)
+            return self._json(403, {"ok": False, "error": "无权操作该任务"})
+        payload = self._payload() or {}
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            return self._json(400, {"ok": False, "error": "指导内容为空"})
+        if run.status in ("done", "error", "cancelled"):
+            return self._json(409, {"ok": False,
+                                    "error": f"任务已结束（{run.status}），请发起新任务"})
+        run.steer.send(text[:4000])
+        _STORE.record_event(run_id, "run.steered", preview=text[:200])
+        _AUDIT.append("run_steer", user=user.name, run_id=run_id,
+                      text_len=len(text))
+        return self._json(200, {"ok": True, "status": run.status,
+                                "pending": run.steer.pending})
 
     def _handle_resolve_write(self, tail: str) -> None:
         """核对队列处置：{"status": "confirmed" | "rolled_back"}。"""
