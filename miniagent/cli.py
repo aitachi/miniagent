@@ -76,17 +76,37 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     ask_fn = _make_ask_fn() if args.permission == "ask" else None
+    from .telemetry import TaskLedger
     agent = Agent(args.workdir, permission_mode=args.permission,
-                  ask_fn=ask_fn, transcript_path=args.resume)
+                  ask_fn=ask_fn, transcript_path=args.resume,
+                  ledger=TaskLedger())
 
     if args.task is not None:
-        # 一次性模式
+        # 一次性模式（M01：前后快照 + 变更审阅报告）
+        from .changes import ChangeTracker
+        tracker = ChangeTracker(os.path.abspath(args.workdir))
+        bash_calls: list[dict] = []
+        agent.hooks.on("after_tool", lambda p: bash_calls.append(
+            {"command": (p.get("args") or {}).get("command", ""),
+             "result": p.get("result", "")})
+            if p.get("tool") == "bash" else None)
+        tracker.before()
         try:
             result = agent.run(args.task)
         except Exception as e:
             print(f"任务失败: {e}", file=sys.stderr)
             return 1
         print(result)
+        try:
+            report = tracker.after(bash_calls)
+            path = os.path.join(os.path.abspath(args.workdir),
+                                ".miniagent", "changes_report.md")
+            print(f"\n{'=' * 60}\n[变更审阅报告] 已保存: {path}\n{'=' * 60}")
+            print(report)
+        except Exception as e:
+            print(f"(变更审阅报告生成失败: {e})", file=sys.stderr)
+        if agent.ledger is not None:
+            print(f"\n[H05 任务账本] {agent.ledger.summary_text()}")
         return 0
 
     # 交互模式

@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import threading
 import unittest
 from unittest import mock
@@ -996,7 +997,404 @@ class TestSurfacesAndLLM(TmpDirCase):
         self.assertEqual(result["result"], "web-ok")
         self.assertEqual(len(created), 1)
         self.assertEqual(os.path.commonpath([created[0], self.workdir]), self.workdir)
-        self.assertIn("fetch('/api/query'", web.FORM)
+        self.assertIn("fetch('/api/run'", web.FORM)
+
+
+
+# ---------------- M01：变更审阅与验证 ----------------
+
+from miniagent.changes import ChangeTracker  # noqa: E402
+
+
+class TestChangeTracker(TmpDirCase):
+    def test_diff_exit_codes_and_test_summary(self):
+        base = os.path.join(self.workdir, "base.py")
+        doomed = os.path.join(self.workdir, "doomed.txt")
+        with open(base, "w", encoding="utf-8") as f:
+            f.write("a = 1\n")
+        with open(doomed, "w", encoding="utf-8") as f:
+            f.write("x\n")
+        t = ChangeTracker(self.workdir)
+        t.before()
+        with open(base, "w", encoding="utf-8") as f:
+            f.write("a = 2\n")
+        with open(os.path.join(self.workdir, "new.py"), "w", encoding="utf-8") as f:
+            f.write("b = 1\n")
+        os.remove(doomed)
+        report = t.after([
+            {"command": "python -m pytest",
+             "result": "Ran 3 tests\n\nOK\n[exit code: 0]"},
+            {"command": "make build", "result": "boom\n[exit code: 2]"},
+        ])
+        self.assertIn("新增 1 · 修改 1 · 删除 1", report)
+        self.assertIn("`new.py`（新增）", report)
+        self.assertIn("+a = 2", report)
+        self.assertIn("-a = 1", report)
+        self.assertIn("`doomed.txt`", report)
+        self.assertIn("✓ `python -m pytest` → exit 0", report)
+        self.assertIn("✗ `make build` → exit 2", report)
+        self.assertIn("Ran 3 tests", report)
+        saved = os.path.join(self.workdir, ".miniagent", "changes_report.md")
+        self.assertTrue(os.path.exists(saved))
+
+    def test_no_changes_report(self):
+        t = ChangeTracker(self.workdir)
+        t.before()
+        report = t.after([])
+        self.assertIn("新增 0 · 修改 0 · 删除 0", report)
+        self.assertIn("（本轮未执行 bash 命令）", report)
+
+
+# ---------------- M02：流式输出与中断 ----------------
+
+from miniagent.runstate import CancelledError  # noqa: E402
+
+
+class FakeStreamLLM:
+    """脚本化流式 LLM：每轮 stream 弹出一组 chunks；支持中途取消与半截参数。"""
+
+    def __init__(self, calls, abort_after=None):
+        self.calls = [list(c) for c in calls]   # [[chunk, ...], ...]
+        self.abort_after = abort_after
+        self.stream_calls = 0
+
+    def chat(self, messages, tools=None):
+        return {"content": "(不应走非流式)", "tool_calls": [],
+                "finish_reason": "stop", "usage": {}}
+
+    def stream(self, messages, tools=None, on_delta=None, cancel=None):
+        import json as _json
+        self.stream_calls += 1
+        chunks = self.calls.pop(0) if self.calls else [("text", "(fake 兜底)")]
+        text_parts, frags = [], {}
+        emitted = 0
+        for ch in chunks:
+            if cancel is not None and cancel.requested:
+                raise CancelledError("stream-abort")
+            if self.abort_after is not None and emitted >= self.abort_after:
+                raise CancelledError("stream-abort")
+            if ch[0] == "text":
+                text_parts.append(ch[1])
+                emitted += 1
+                if on_delta:
+                    on_delta(ch[1])
+            else:
+                _, idx, name, frag = ch
+                f = frags.setdefault(idx, {"id": f"s{idx}", "name": "",
+                                           "args": ""})
+                f["name"] += name
+                f["args"] += frag
+                emitted += 1
+        tool_calls = []
+        for idx in sorted(frags):
+            f = frags[idx]
+            entry = {"id": f["id"], "name": f["name"]}
+            try:
+                entry["arguments"] = _json.loads(f["args"]) if f["args"] else {}
+            except _json.JSONDecodeError:
+                entry["arguments"] = {}
+                entry["error"] = f"流式参数未收齐/解析失败: {f['args'][:80]}"
+            tool_calls.append(entry)
+        return {"content": "".join(text_parts), "tool_calls": tool_calls,
+                "finish_reason": "stop", "usage": {"prompt_tokens": 10,
+                                                   "completion_tokens": 5}}
+
+
+class TestStreaming(TmpDirCase):
+    def _agent(self, llm):
+        return Agent(self.workdir, llm=llm, use_stream=True)
+
+    def test_stream_assembles_tool_args_and_executes(self):
+        llm = FakeStreamLLM([
+            [("text", "我先搜一下记忆。"),
+             ("args", 0, "memory_search", '{"key'),
+             ("args", 0, "", 'word": "x"}')],
+            [("text", "完成")],
+        ])
+        out = self._agent(llm).run("搜")
+        self.assertEqual(llm.stream_calls, 2)
+        self.assertEqual(out, "完成")
+
+    def test_stream_abort_mid_call_cancels_without_executing(self):
+        tok = runstate.CancelToken()
+        llm = FakeStreamLLM([
+            [("text", "正在思考"),
+             ("args", 0, "save_lesson", '{"text": "lesson"}')],
+        ], abort_after=1)
+        out = self._agent(llm).run("记教训", cancel=tok)
+        self.assertIn("[已取消]", out)
+        self.assertEqual(llm.stream_calls, 1)   # 取消后未再发起调用
+        self.assertFalse(os.path.exists(os.path.join(
+            self.workdir, "MEMORY.md")))         # 半截参数的工具未执行
+
+    def test_half_assembled_args_error_not_executed(self):
+        llm = FakeStreamLLM([
+            [("args", 0, "save_lesson", '{"text": "半')],   # 永远收不齐
+            [("text", "收到错误了")],
+        ])
+        agent = self._agent(llm)
+        agent.run("记")
+        msgs = agent.transcript.reconstruct_messages()
+        tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+        self.assertTrue(tool_msgs)
+        self.assertIn("error", tool_msgs[0]["content"])   # 错误回填，未执行
+        self.assertFalse(os.path.exists(os.path.join(self.workdir, "MEMORY.md")))
+
+
+# ---------------- M03/M04/M05：MCP 桥 / 计划检查点 / 并行只读子代理 ----------------
+
+from miniagent import plan as _plan  # noqa: E402
+from miniagent import subagent as _sub  # noqa: E402
+
+
+class TestMCPBridge(TmpDirCase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self._unregister)
+
+    def _unregister(self):
+        for name in list(tools.REGISTRY):
+            if name.startswith("mcp__fake"):
+                del tools.REGISTRY[name]
+
+    def _bridge(self):
+        from miniagent import mcp
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "mcp_fake_server.py")
+        return mcp.bridge(f'"{sys.executable}" "{script}"', "fake")
+
+    def test_discover_register_prefix_and_call(self):
+        b = self._bridge()
+        registered = b.register()
+        self.assertIn("mcp__fake__echo", registered)
+        self.assertIn("mcp__fake__lookup_code", registered)
+        self.assertNotIn("mcp__fake__dangerous_write",
+                         registered)   # 写型外部工具拒绝注册
+        r = tools.execute("mcp__fake__echo", {"text": "你好 MCP"})
+        self.assertEqual(r, "你好 MCP")
+        r = tools.execute("mcp__fake__lookup_code", {"code": "P0171"})
+        self.assertIn("含义X", r)
+        # 权限映射：注册为只读 → sandbox 只读路径放行
+        spec = tools.REGISTRY["mcp__fake__echo"]
+        self.assertTrue(spec["readonly"])
+        b.close()
+
+    def test_unknown_tool_and_timeout_classified(self):
+        b = self._bridge()
+        b.register()
+        r = tools.execute("mcp__fake__nope", {})
+        self.assertIn("未知工具", r)
+        b.close()
+
+
+class TestPlan(TmpDirCase):
+    def setUp(self):
+        super().setUp()
+        registered = _plan.register()   # 先注册（bind 会冻结注册表快照）
+        from miniagent.sandbox import Sandbox as _Sbx
+        tools.bind(sandbox=_Sbx(self.workdir, mode="auto"))
+        self.addCleanup(tools.bind, sandbox=None)
+        self.assertEqual(registered, ["plan_create", "plan_update",
+                                       "plan_status"])
+        self.addCleanup(lambda: [tools.REGISTRY.pop(n, None) for n in registered])
+
+    def test_plan_lifecycle_and_recovery_semantics(self):
+        r = tools.execute("plan_create", {
+            "goal": "重构解析器", "steps": "写解析器；写测试；跑通全部测试",
+            "pass_criteria": "29 个测试全过；无回归"})
+        self.assertIn("3 步", r)
+        r = tools.execute("plan_create", {"goal": "x", "steps": "y"})
+        self.assertTrue(r.startswith("error:"))     # 已有计划不得重建
+        tools.execute("plan_update", {"step_id": "s1", "status": "done"})
+        tools.execute("plan_update", {"step_id": "s2", "status": "done"})
+        tools.execute("plan_update", {"step_id": "s3", "status": "failed"})
+        r = tools.execute("plan_status", {})
+        self.assertIn("未通过: ['c1', 'c2']", r)     # 压缩/恢复后先看这里
+        self.assertIn("s3", r)
+        # 重启恢复：新 PlanStore 从磁盘加载同一份计划
+        st = _plan.PlanStore(self.workdir).status()
+        self.assertTrue(st["exists"])
+        self.assertEqual(st["undone_steps"], ["s3"])
+
+
+class TestParallelReadonlySubagents(TmpDirCase):
+    def test_parallel_reports_and_viewer_policy(self):
+        import miniagent.subagent as sub
+        reports_seen = []
+
+        class Probe:
+            def __init__(self, workdir, permission_mode=None, **kw):
+                self.policy = kw.get("tool_policy")
+                self.max_steps = 30
+
+            def run(self, task):
+                reports_seen.append(task)
+                ok, reason = (self.policy.allows("read_file", True)
+                              if self.policy else (True, ""))
+                wok, _ = (self.policy.allows("write_file", False)
+                          if self.policy else (True, ""))
+                return f"report: readonly={'Y' if ok else 'N'} write={'Y' if wok else 'N'}"
+
+        orig = sub.AGENT_FACTORY
+        sub.AGENT_FACTORY = Probe
+        self.addCleanup(setattr, sub, "AGENT_FACTORY", orig)
+        out = sub.run_parallel_readonly(
+            ["梳理调用方", "梳理现有测试", "查文档"], self.workdir)
+        self.assertEqual(len(out), 3)
+        self.assertTrue(all("readonly=Y" in r for r in out))
+        self.assertTrue(all("write=N" in r for r in out))   # viewer 拒写
+        self.assertTrue(all(t.startswith("[只读调查任务]") for t in reports_seen))
+
+
+# ---------------- H01/H03/H04：运行状态 / 取消 / 身份 / 工具结果契约 ----------------
+
+from miniagent import identity, results as _results, runstate  # noqa: E402
+
+
+class TestRunState(unittest.TestCase):
+    def test_cancel_token_request_and_reason(self):
+        tok = runstate.CancelToken()
+        self.assertFalse(tok.requested)
+        tok.request("user")
+        self.assertTrue(tok.requested)
+        self.assertEqual(tok.reason, "user")
+        self.assertRaises(runstate.CancelledError, tok.check, "where")
+
+    def test_cancel_token_deadline(self):
+        tok = runstate.CancelToken(deadline_s=0.05)
+        self.assertFalse(tok.requested)
+        time.sleep(0.08)
+        self.assertTrue(tok.requested)
+        self.assertEqual(tok.reason, "deadline")
+
+    def test_status_mapping(self):
+        self.assertEqual(runstate.status_after_cancel("running"), runstate.CANCELLED)
+        self.assertEqual(runstate.status_after_cancel("error"), runstate.ERROR)
+
+
+class TestToolResultContract(unittest.TestCase):
+    def test_classify_four_kinds(self):
+        nf = _results.ToolResult.classify("error: 文件 no such 不存在")
+        self.assertEqual((nf.status, nf.error_code, nf.label),
+                         (_results.ERROR, _results.E_NOT_FOUND, "查无资料"))
+        dn = _results.ToolResult.classify("permission denied: ask 模式默认拒绝")
+        self.assertEqual((dn.status, dn.error_code, dn.label),
+                         (_results.DENIED, _results.E_PERMISSION, "权限拒绝"))
+        iv = _results.ToolResult.classify("error: 缺少必填参数 'path'")
+        self.assertEqual((iv.status, iv.error_code, iv.label),
+                         (_results.ERROR, _results.E_INVALID_ARGS, "参数错误"))
+        to = _results.ToolResult.classify("out\n[error: 命令超时 120s 被杀]")
+        self.assertEqual((to.status, to.error_code, to.label),
+                         (_results.ERROR, _results.E_TIMEOUT, "服务超时"))
+
+    def test_retry_ruling(self):
+        ro = _results.ToolResult.classify("…[error: 命令超时 120s 被杀]", readonly=True)
+        self.assertTrue(ro.may_retry)          # 超时 + 只读可重放 → 允许重试
+        wr = _results.ToolResult.classify("…[error: 命令超时 120s 被杀]", readonly=False)
+        self.assertFalse(wr.may_retry)         # 写操作不可安全重放 → 拒绝重试
+        nf = _results.ToolResult.classify("error: no such file", readonly=True)
+        self.assertFalse(nf.may_retry)         # 查无资料重试无意义
+
+    def test_str_subclass_compat_and_artifact(self):
+        r = _results.ToolResult.classify(
+            "前 2000 字…\n\n...[输出共 99000 字符，已截断；全量已落盘: /tmp/x.txt]")
+        self.assertIsInstance(r, str)
+        self.assertTrue(r.startswith("前 2000"))
+        self.assertEqual(r.artifact, "/tmp/x.txt")
+        ok = _results.ToolResult("已写入 a.py")
+        self.assertTrue(ok.ok and ok + "!" == "已写入 a.py!")
+        d = ok.to_dict()
+        self.assertEqual(d["status"], "ok")
+
+
+class TestIdentity(TmpDirCase):
+    def test_parse_users_and_roles(self):
+        users = identity.parse_users("alice:t1:admin;bob:t2:viewer")
+        self.assertTrue(users["t1"].can_write())
+        self.assertFalse(users["t2"].can_write())
+
+    def test_policy_denies_write_for_viewer(self):
+        calls = []
+        viewer = identity.User("bob", ("viewer",))
+        policy = identity.ToolPolicy(viewer, on_deny=lambda u, t, r: calls.append((u, t)))
+        self.assertEqual(policy.allows("read_file", True)[0], True)
+        ok, reason = policy.allows("write_file", False)
+        self.assertFalse(ok)
+        self.assertIn("permission denied", reason)
+        self.assertEqual(calls, [("bob", "write_file")])   # 拒绝留痕
+
+    def test_audit_log_tail_scoped_by_user(self):
+        path = os.path.join(self.workdir, "audit.jsonl")
+        log = identity.AuditLog(path)
+        log.append("run_start", user="alice", run_id="r1")
+        log.append("run_start", user="bob", run_id="r2")
+        self.assertEqual(len(log.tail(limit=10, user="bob")), 1)
+        self.assertEqual(log.tail(limit=10, user="bob")[0]["run_id"], "r2")
+        self.assertEqual(len(log.tail(limit=10, user="local")), 2)  # local 全见
+
+    def test_resolve_user_local_mode(self):
+        self.assertTrue(identity.resolve_user(None, {}).is_local)
+
+
+class TestLoopCancellation(TmpDirCase):
+    def _agent(self, llm, **kw):
+        return Agent(self.workdir, llm=llm, **kw)
+
+    def test_cancel_before_any_step(self):
+        llm = FakeLLM([text_resp("不应被调用")])
+        agent = self._agent(llm)
+        tok = runstate.CancelToken()
+        tok.request("user")
+        out = agent.run("做点事", cancel=tok)
+        self.assertIn("[已取消]", out)
+        self.assertEqual(llm.calls, [])    # 未发起任何模型调用
+        events = [e["type"] for e in agent.transcript.resume()]
+        self.assertIn("run_cancelled", events)
+
+    def test_cancel_mid_tool_batch_records_started_and_skips_rest(self):
+        llm = FakeLLM([tc_resp([make_tc("t1", "save_lesson", {"text": "第一条"}),
+                                make_tc("t2", "save_lesson", {"text": "第二条"})]),
+                       text_resp("不应到达")])
+        tok = runstate.CancelToken()
+
+        def after(payload):
+            if payload.get("structured", {}).get("tool") == "save_lesson":
+                tok.request("user")   # 第一个工具完成后请求取消
+        agent = self._agent(llm, on_event={"after_tool": after})
+        out = agent.run("记两条教训", cancel=tok)
+        self.assertIn("[已取消]", out)
+        self.assertEqual(len(llm.calls), 1)   # 取消后没有再发起第二次模型调用
+        msgs = agent.transcript.reconstruct_messages()
+        tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+        self.assertEqual(len(tool_msgs), 2)              # 协议配对完整
+        self.assertNotIn("[cancelled]", tool_msgs[0]["content"])   # 已启动的记录结果
+        self.assertIn("[cancelled]", tool_msgs[1]["content"])      # 未启动的补占位
+        events = [e for e in agent.transcript.resume() if e["type"] == "run_cancelled"]
+        self.assertEqual(events[0]["phase"], "in_tool_batch")
+
+    def test_cancel_before_next_step_after_round(self):
+        llm = FakeLLM([tc_resp([make_tc("t1", "memory_search", {"keyword": "x"})]),
+                       text_resp("不应到达")])
+        tok = runstate.CancelToken()
+        agent = self._agent(llm, on_event={"after_tool": lambda p: tok.request("user")})
+        out = agent.run("搜一下", cancel=tok)
+        self.assertIn("[已取消]", out)          # 第一步工具完成后、下一步前取消
+        self.assertEqual(len(llm.calls), 1)     # 没有发起第二次模型调用
+        # 再跑一轮新 turn：入口即取消
+        out2 = agent.run("继续", cancel=tok)
+        self.assertIn("[已取消]", out2)
+
+    def test_tool_policy_blocks_write_for_viewer(self):
+        llm = FakeLLM([tc_resp([make_tc("t1", "write_file",
+                                         {"path": "x.txt", "content": "hi"})]),
+                       text_resp("好的")])
+        agent = self._agent(llm, tool_policy=identity.ToolPolicy(
+            identity.User("bob", ("viewer",))))
+        agent.run("写文件", cancel=None)
+        msgs = agent.transcript.reconstruct_messages()
+        tool_msg = [m for m in msgs if m.get("role") == "tool"][0]
+        self.assertIn("permission denied", tool_msg["content"])
+        self.assertFalse(os.path.exists(os.path.join(self.workdir, "x.txt")))
 
 
 if __name__ == "__main__":

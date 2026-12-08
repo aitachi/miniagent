@@ -1,8 +1,8 @@
 # miniagent
 
-**最小完备 Coding Agent 的设计、实现与验证** —— 把一个只会生成 token 的模型(默认 `qwen3.7-max`,30 万上下文),变成一个能读文件、跑命令、记教训、守边界的工程实体。
+**最小完备 Coding Agent 的设计、实现与验证** —— 把一个只会生成 token 的模型(默认 `qwen3.7-max`,30 万上下文),变成一个能读文件、跑命令、记教训、守边界、**可取消、可恢复、可核对账本**的工程实体。
 
-核心约 1,500 行(15 个 Python 文件、13 个实质模块),唯一第三方依赖 `requests`。Python 3.10+,零编译,Docker 可跑。
+核心约 4,100 行(23 个 Python 文件、21 个实质模块),唯一第三方依赖 `requests`。Python 3.10+,零编译,Docker 可跑。
 
 > 📄 **[完整技术报告(PDF,13 页)](docs/miniagent_report_full.pdf)** — 概览 · 模块设计 · 如何运行 · 对比报告 · 问题与解决 · 工程问答(16 题) · 压力测试
 > 📄 **[工程问答独立 PDF](docs/miniagent_interview.pdf)** — DeepSeek Agent 岗三面连环追问 × 实战回答
@@ -14,24 +14,33 @@
 | | 宪法 | 落地 |
 |---|---|---|
 | 一 | **Prompt Cache 神圣** | 同一 Agent 会话内 system 前缀冻结；压缩只替换中段并保留头尾 |
-| 二 | **窄腰核心** | 核心 = 一个循环 + 一个消息列表 + 一个工具调用协议;沙盒/记忆/技能/Hooks/ACP 全部挂在边上 |
+| 二 | **窄腰核心** | 核心 = 一个循环 + 一个消息列表 + 一个工具调用协议;沙盒/记忆/技能/Hooks/取消/账本/存储全部挂在边上 |
+| 三 | **取消是请求，不是强杀** | Python 线程不可安全强杀——取消 = 令牌请求 + 检查点生效;已启动的操作记录结果后收尾 |
 
 ## 三层架构
 
 ```
-表面层   cli.py(终端交互/一次性任务) · web.py(HTTP 查询表单) · acp.py(stdio JSON-RPC 宿主)
+表面层   cli.py(终端交互/一次性任务/变更审阅报告) · web.py(HTTP + 运行/取消/续聊/幂等/流式) · acp.py(stdio JSON-RPC 宿主)
 ─────────────────────────────────────────────────────────────────
-Harness  loop.py(窄腰核心 Agent:while ask→act→append)
-          ├─ context.py   每步 preflight 压缩(85% 阈值/头尾保留/免疫包裹)
-          ├─ tools.py     Agent 实例级 ToolRuntime + 11 工具 + 校验 + 50K 落盘治理
+Harness  loop.py(窄腰核心 Agent:while ask→act→append + 取消检查点 + 预算硬墙)
+          ├─ context.py   每步 preflight 压缩(85% 阈值/头尾保留/免疫包裹/压缩用量入账)
+          ├─ tools.py     Agent 实例级 ToolRuntime + 11 工具 + 校验 + 50K 落盘治理 + 结构化结果
+          ├─ results.py   统一工具结果契约(状态/错误码/可重试/产物引用,str 子类全兼容)
+          ├─ runstate.py  运行状态机 + CancelToken(协作式取消) + Deadline
           ├─ sandbox.py   注册表同源工具集→hardline→三分级→路径工具围栏
+          ├─ identity.py  用户/角色→ToolPolicy(默认只读+写白名单) + 审计账本
+          ├─ telemetry.py 任务级预算账本(主/子代理/压缩同预算) + 耗时分解
+          ├─ store.py     SQLite 会话/运行持久化 + request_id 幂等 + 写操作核对队列
+          ├─ changes.py   任务前后快照→按文件分组 diff + 命令退出码 + 测试摘要
           ├─ hooks.py     Agent 实例级 HookManager + 进程外 hook(30s 强杀)+ stop 闩锁
           ├─ memory.py    MEMORY.md 冻结快照 + provenance 追加 + 注入安检
           ├─ skills.py    SKILL.md 索引常驻一行 + 正文按需注入
-          ├─ subagent.py  delegate_task 隔离派生(独立上下文/预算/transcript)
+          ├─ subagent.py  delegate_task 隔离派生 + 并行只读调查(viewer 策略)
+          ├─ mcp.py       MCP stdio 桥(发现/命名前缀隔离/超时/只读映射)
+          ├─ plan.py      长任务计划检查点(压缩/恢复后从未完成验证继续)
           └─ session.py   JSONL transcript + 压缩快照重放(坏行容错)
 ─────────────────────────────────────────────────────────────────
-模型层   llm.py → qwen3.7-max(OpenAI 兼容,429/5xx 指数退避重试)
+模型层   llm.py → qwen3.7-max(OpenAI 兼容,429/5xx 指数退避重试,SSE 流式+流中取消)
 ```
 
 ## 整体工作流
@@ -42,101 +51,148 @@ flowchart TD
     GUARD --> LOOP
 
     subgraph LOOP[loop.py 窄腰核心 · while 预算内]
-        PRE[context.py preflight<br/>估 token>85% → 头尾保留压缩<br/>中段 LLM 摘要+免疫包裹] --> LLM[llm.py → qwen3.7-max<br/>429/5xx 退避重试≤5<br/>溢出→强制压缩自愈≤3]
-        LLM --> DEC{有 tool_calls?}
-        DEC -- 否 --> DONE[终止:最终回答]
+        CK1{取消令牌已请求?<br/>H01 检查点}
+        CK1 -- 是 --> CX[记录 run_cancelled 事件<br/>未启动的步骤不再执行<br/>已启动操作记录结果]
+        CK1 -- 否 --> BUD{任务 token 预算耗尽?<br/>H05 硬墙}
+        BUD -- 是 --> GRACE
+        BUD -- 否 --> PRE[context.py preflight<br/>估 token>85% → 头尾保留压缩<br/>压缩用量入任务账本]
+        PRE --> LLM[llm.py → qwen3.7-max<br/>流式:文本增量 on_delta · 流中可取消<br/>非流式:429/5xx 退避重试≤5]
+        LLM --> DEC{有 tool_calls?<br/>参数收齐且解析成功?}
+        DEC -- 否/最终回答 --> DONE[终止:最终回答]
         DEC -- 是 --> VALIDATE{tools.py 注册表/参数合法?}
         VALIDATE -- 否 --> FILL
-        VALIDATE -- 是 --> JUDGE{sandbox.py 放行?<br/>hardline→权限→路径围栏}
+        VALIDATE -- 是 --> JUDGE{sandbox.py + identity.py 放行?<br/>hardline→fail-closed→只读→模式→角色策略}
         JUDGE -- 否 --> FILL
         JUDGE -- 是 --> HOOK[hooks.py before_tool<br/>进程外 30s 强杀 · veto 即阻断]
-        HOOK -- 放行 --> EXEC[tools.py 执行 11 工具<br/>校验 · >50K 落盘只回 2K preview]
+        HOOK -- 放行 --> CK2{取消令牌已请求?<br/>工具启动前检查点}
+        CK2 -- 是 --> FILL["[cancelled] 占位回填<br/>保住协议配对"]
+        CK2 -- 否 --> EXEC[tools.py 执行<br/>>50K 落盘只回 2K preview]
+        EXEC --> RES[results.py 结构化结果<br/>状态/错误码/可重试/产物引用]
         HOOK -- 拒绝 --> FILL[错误文本回填,模型换路]
-        EXEC --> APPEND[result append 只追加,缓存安全]
+        RES --> APPEND[result append 只追加,缓存安全]
         FILL --> APPEND
-        APPEND --> SESS[session.py JSONL<br/>逐行追加 · 坏行容错]
-        SESS --> PRE
+        APPEND --> SESS[session.py JSONL 逐行追加<br/>store.py 运行/写操作登记]
+        SESS --> CK1
+        GRACE[预算耗尽 grace 收尾<br/>给出已有结果] --> DONE
     end
 
-    LLM -.派生.-> SUB[subagent.py delegate_task<br/>独立 messages/transcript/预算 30 步<br/>只回蒸馏报告 ≤10K]
+    CX -.-> DONE
+    LLM -.派生.-> SUB[subagent.py delegate_task<br/>独立 messages/transcript/预算 30 步<br/>用量回卷同一任务账本]
     SUB -.distill 回主线.-> APPEND
-    SESS -.save_lesson→下个 Agent 生效.-> MEM[memory.py MEMORY.md<br/>Agent 创建时冻结快照<br/>provenance 追加 · 注入安检]
+    LLM -.并行派生.-> PAR[run_parallel_readonly<br/>viewer 策略禁止写 · 3 并发]
+    SESS -.save_lesson→下个 Agent 生效.-> MEM[memory.py MEMORY.md<br/>冻结快照 · 注入安检]
 ```
 
-**如何读这张图**:主线是中间纵列的一次 turn — 每一步先过 preflight(窗口没超就原样放行,前缀不动即缓存命中),再把消息列表发给模型;模型要么回文本(不调工具→循环结束),要么回 `tool_calls`。每次工具调用依次经过注册/参数校验 → hardline/权限裁决 → before_tool hook；未知、畸形或危险调用不会进入 before_tool/handler，after_tool 仍统一收到失败结果。任何一环说"不"都把错误文本回填给模型自行换路 — **这是 miniagent 最核心的自愈语义**。
+**如何读这张图**:主线是中间纵列的一次 turn — 每一步先过两个新检查点(**取消令牌**与**任务预算**),再 preflight、再发模型;每次工具调用依次经过 注册/参数校验 → hardline/权限/角色策略裁决 → before_tool hook → **工具启动前取消检查**。任何一环说"不"都把结构化错误回填给模型自行换路 — **这是 miniagent 最核心的自愈语义**;取消与预算耗尽则走"不再启动下一步、已有结果保留"的收尾路径。
 
-**一个真实 turn 的走读**(历史压测任务,30 万窗口被真实逼近):模型先 `read_file` 一个 240KB 日志 → 结果治理触发,全量 255,935 字符落盘,模型只见 2,130 字符 preview + 文件路径 → 模型按 preview 判断再 grep 定位 → 若干步后 preflight 估算超 85%,中段被摘要压缩(免疫包裹注入,system 与首条 user 原样保留)→ 任务继续直到最终总结。消息与压缩后的消息快照都写入 transcript；`--resume` 按事件顺序恢复压缩后的真实上下文，而不是回到压缩前。
+**一个真实 turn 的走读**(历史压测任务,30 万窗口被真实逼近):模型先 `read_file` 一个 240KB 日志 → 结果治理触发,全量 255,935 字符落盘,模型只见 2,130 字符 preview + 文件路径 → 模型按 preview 判断再 grep 定位 → 若干步后 preflight 估算超 85%,中段被摘要压缩(免疫包裹注入)→ 任务继续直到最终总结。如今这条链路上的每一次 LLM 调用、每一个工具结果、压缩摘要的消耗都进同一本 `telemetry.py` 任务账本;用户中途点「停止」,取消在下一个检查点生效,已启动的操作记录结果,未启动的不再执行。
 
-## 模块设计(13 模块 · 每模块:职责→分级→防什么事故)
+## 任务生命周期与取消(H01)
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: POST /api/run
+    pending --> running: 后台线程启动
+    running --> cancelling: POST /api/cancel<br/>或 Deadline 到期
+    running --> done: 模型给出最终回答
+    running --> error: 异常
+    cancelling --> cancelled: 当前操作收尾后<br/>记录 run_cancelled
+    cancelled --> [*]
+    done --> [*]
+    error --> [*]
+
+    note right of cancelling
+        区分「已请求取消」与「已结束」:
+        cancelling 期间在途 LLM/工具
+        自然收尾并记录结果;
+        并发名额在真实终态才释放
+    end note
+```
+
+取消检查点三处:**发起下一步之前**(压缩与模型调用都不再启动)、**工具批内每个工具启动之前**(已执行的记录结果,未执行的补 `[cancelled]` 占位保住 OpenAI 协议配对)、**流式传输中**(SSE 流立即断开,半截工具参数绝不执行)。验收:`tests/test_all.py::TestLoopCancellation` + `tests/test_e2e.py::TestE2ECancel`。
+
+## 会话恢复与幂等(H02)
+
+```mermaid
+flowchart LR
+    REQ[POST /api/run<br/>text + session_id + request_id] --> IDEM{request_id<br/>已存在?}
+    IDEM -- 是 --> DUP[返回既有 run_id<br/>duplicate:true 不重复执行]
+    IDEM -- 否 --> OWN{会话归属校验<br/>H03}
+    OWN -- 他人会话 --> D403[403 + 审计]
+    OWN -- 通过 --> SER{同会话有<br/>活跃任务?}
+    SER -- 是 --> D409[409 写操作串行]
+    SER -- 否 --> RUN[启动运行<br/>落库 runs 表]
+    RUN --> WO{运行中写工具执行}
+    WO -- 每次成功写 --> WQ[writes 核对队列 open]
+    RUN -- 正常完成 --> CONF[批量确认 confirmed]
+    RUN -- 崩溃/重启中断 --> KEEP[保持 open 待人工核对]
+    KEEP --> RC[POST /api/writes/&lt;id&gt;<br/>confirmed | rolled_back]
+    RUN -- 会话映射落库 --> SS[sessions 表<br/>workdir + 最新 transcript]
+    SS -- 服务重启 --> RS[按原 ID 续聊<br/>transcript 重建 Agent<br/>消息列表连续]
+```
+
+重启恢复三件套:`store.py` 在服务启动时把崩溃遗留的活跃运行标记 `interrupted`(结果未知),其已登记写操作保持 open 进入核对队列;`sessions` 表保存 会话→workdir→最新 transcript 映射,续聊时用 transcript 重建 Agent;`request_id`(body 或 `Idempotency-Key` 头)保证重复提交只生成一次运行。验收:`tests/test_e2e.py::TestE2ERestartRecovery / TestE2EInterruptedWrites`。
+
+## 模块设计(21 模块 · 每模块:职责→分级→防什么事故)
 
 分级含义:**[L0]** 骨架(能跑) · **[L1]** 健壮(失败路径处理) · **[L2]** 生产化(生产事故反推的机制) · **[L3]** 演化(对照 kimi/Hermes 的下一级,按需取不强上)。
 
 | # | 模块 | 行 | 职责一句话 | 分级 | 防什么事故 | 参照物 |
 |---|---|---|---|---|---|---|
-| 1 | `loop.py` | 约 200 | 主循环 ask→act→append,唯一窄腰核心 | [L2] | 死循环烧钱、崩溃丢进度、不可回放 | kimi 主循环 |
-| 2 | `context.py` | 约 100 | 每步 preflight 压缩(85% 阈值) | [L2] | token 溢出即死;粗暴截断打碎缓存 | kimi 阈值+头尾保留 |
-| 3 | `tools.py` | 约 310 | 实例级 runtime+11 工具注册/校验/治理 | [L2] | 会话串绑、schema 漂移、超长结果灌窗 | kimi 截断+落盘 |
-| 4 | `sandbox.py` | 约 100 | 注册表同源名单+hardline+权限+路径围栏 | [L3] | 未知工具、危险命令、路径越界 | Hermes hardline 先于 yolo |
-| 5 | `memory.py` | 约 90 | 冻结快照+追加+快照/搜索注入安检 | [L2] | 跨项目串记忆、毒记忆劫持新会话 | kimi AppendLogStore |
-| 6 | `skills.py` | 约 80 | 索引一行常驻,正文按需取 | [L1] | 提示词膨胀撑爆前缀缓存 | kimi 三层披露 |
-| 7 | `hooks.py` | 约 130 | 实例级 5 事件+进程外 hook+闩锁 | [L2] | 会话串 hook、hook 崩溃、stop 死锁 | kimi stopHook 闩锁 |
-| 8 | `acp.py` | 约 85 | stdio JSON-RPC 多 session 分发 | [L1] | 一条 print 毁掉协议流、session 串线 | ACP 协议 |
-| 9 | `session.py` | 约 80 | JSONL 消息/压缩快照重放+TTL | [L2] | 压缩后 resume 回退;并发文件名碰撞 | kimi append-only |
-| 10 | `subagent.py` | 约 30 | delegate_task 上下文隔离派生 | [L1] | 探索污染主线;父子压缩分叉 | kimi 扁平子代理 |
-| 11 | `llm.py` | 约 100 | OpenAI 兼容+退避重试+溢出自愈 | [L2] | 429/5xx、arguments 解析失败 | kimi 溢出自愈≤3 |
-| 12 | `cli.py` | 约 90 | 交互/一次性/ask 三形态 | [L1] | GBK 乱码、无恢复入口 | — |
-| 13 | `web.py` | 约 150 | HTTP 表面+独立 workdir+并发闸 | [L1] | 请求串目录、超时后并发闸失效 | — |
+| 1 | `loop.py` | 374 | 主循环 ask→act→append+取消检查点+预算硬墙 | [L2] | 死循环烧钱、崩溃丢进度、不可取消 | kimi 主循环 |
+| 2 | `context.py` | 165 | 每步 preflight 压缩(85% 阈值) | [L2] | token 溢出即死;粗暴截断打碎缓存 | kimi 阈值+头尾保留 |
+| 3 | `tools.py` | 401 | 实例级 runtime+11 工具注册/校验/治理 | [L2] | 会话串绑、schema 漂移、超长结果灌窗 | kimi 截断+落盘 |
+| 4 | `results.py` | 150 | 统一工具结果契约(状态/错误码/可重试/产物) | [L2] | 界面靠字符串前缀猜结果;不可重试也重试 | OpenAI tool result 语义 |
+| 5 | `runstate.py` | 79 | 运行状态机+CancelToken+Deadline | [L2] | 同步超时后后台失控;无法区分取消请求与终态 | dsh 取消一等公民 |
+| 6 | `identity.py` | 149 | 用户/角色→ToolPolicy+审计账本 | [L2] | 共享部署越权用写工具、越权读他人会话 | Hermes 权限链 |
+| 7 | `telemetry.py` | 118 | 任务级预算账本(主/子/压缩同预算)+耗时分解 | [L2] | 一单花多少/慢在哪说不清;预算无硬墙 | kimi budget ledger |
+| 8 | `store.py` | 211 | SQLite 会话/运行持久化+幂等+写核对队列 | [L2] | 重启丢会话;重复提交重复执行;中断写结果未知 | dsh "logged" 不变量 |
+| 9 | `changes.py` | 219 | 前后快照→分组 diff+退出码+测试摘要 | [L1] | 用户看不见本轮改了什么、跑了哪些检查 | Claude Code 变更审阅 |
+| 10 | `sandbox.py` | 120 | 注册表同源名单+hardline+权限+路径围栏 | [L3] | 未知工具、危险命令、路径越界 | Hermes hardline 先于 yolo |
+| 11 | `memory.py` | 103 | 冻结快照+追加+快照/搜索注入安检 | [L2] | 跨项目串记忆、毒记忆劫持新会话 | kimi AppendLogStore |
+| 12 | `skills.py` | 86 | 索引一行常驻,正文按需取 | [L1] | 提示词膨胀撑爆前缀缓存 | kimi 三层披露 |
+| 13 | `hooks.py` | 166 | 实例级 5 事件+进程外 hook+闩锁 | [L2] | 会话串 hook、hook 崩溃、stop 死锁 | kimi stopHook 闩锁 |
+| 14 | `mcp.py` | 236 | MCP stdio 桥:发现/前缀隔离/超时/只读映射 | [L1] | 外部工具重名冲突、写型工具混入、桥挂死 | MCP 协议 |
+| 15 | `plan.py` | 182 | 长任务计划检查点(步骤/通过条件持久化) | [L1] | 压缩或恢复后丢子目标、忘未过验证 | Claude Code plan 文件 |
+| 16 | `subagent.py` | 126 | delegate_task 隔离派生+并行只读调查 | [L1] | 探索污染主线;并行写冲突 | kimi 扁平子代理 |
+| 17 | `session.py` | 130 | JSONL 消息/压缩快照重放+TTL | [L2] | 压缩后 resume 回退;并发文件名碰撞 | kimi append-only |
+| 18 | `llm.py` | 207 | OpenAI 兼容+退避重试+SSE 流式/流中取消 | [L2] | 429/5xx、半截工具参数被执行 | kimi 溢出自愈≤3 |
+| 19 | `acp.py` | 104 | stdio JSON-RPC 多 session 分发 | [L1] | 一条 print 毁掉协议流、session 串线 | ACP 协议 |
+| 20 | `cli.py` | 147 | 交互/一次性/ask 三形态+变更报告+账本摘要 | [L1] | GBK 乱码、无恢复入口 | — |
+| 21 | `web.py` | 607 | HTTP 表面:运行/取消/续聊/幂等/流式/审计 | [L2] | 请求串目录、超时闸失效、重启丢状态 | — |
 
-### 逐模块详述
+### 逐模块详述(新增模块)
 
-**1. 主循环 `loop.py`[L2]** — ask→act→append。消息列表是会话状态;终止由模型决定(不调工具即结束);工具错误作为文本回填让模型自愈;正常步骤只追加，压缩则以显式快照事件替换中段。`MAX_STEPS`(默认 60)预算硬墙兜底,耗尽后给一次 grace 收尾调用。
+**4. 工具结果契约 `results.py`[L2]** — `ToolResult` 是 **str 子类**:字符串本体 = 模型侧协议文本(旧前缀 `error:` / `permission denied:` / `blocked by hook:` 语义不变,自愈不受影响),属性携带 `status`(ok/error/denied/blocked/invalid/cancelled)、`error_code`(查无资料/权限拒绝/参数错误/服务超时/…)、`retryable+replay_safe`(重试裁决:只有「值得重试 且 只读可重放」才 `may_retry`)、`artifact`(结果治理落盘路径)。旧工具字符串经 `classify()` 适配成结构化;`loop._run_tool` 每条路径产出结构化结果,`after_tool` 事件携带 `structured` 字典供界面与调度器消费。
 
-**2. 上下文 `context.py`[L2]** — chars/4 粗估;超 85% `MAX_CONTEXT`(默认 30 万)触发,未触发原样返回(缓存安全)。head = system + 首条 user;tail 从尾部倒走 ≤20% 预算;**不切 tool_call/result 对**;最后一条 user 必须在 tail。中段 LLM 摘要以 `[CONTEXT COMPACTION — REFERENCE ONLY]` 免疫包裹;摘要失败 fail-open 不阻塞主循环。
+**5. 运行状态 `runstate.py`[L2]** — 状态机 `pending → running → cancelling → done/error/cancelled`,区分「已请求取消」与「已结束」;`CancelToken` 线程安全,支持 `Deadline`(超时=软取消);取消是协作式协议,不是线程强杀。
 
-**3. 工具 `tools.py`[L2]** — schema+handler 字典注册表。11 个内置工具:`read_file` / `list_dir` / `grep` / `glob` / `write_file` / `edit_file` / `bash` / `skill_view` / `save_lesson` / `delegate_task` / `memory_search`。每个 Agent 创建时冻结一个 `ToolRuntime` 注册表快照并绑定自己的 sandbox/skills/memory；required、类型、额外参数和重复/非法注册都 fail-fast。结果超 50K 字符全量落盘 `.miniagent/tool_results/`,模型只见 2K preview + 路径;bash 输出 30K 截断。
+**6. 身份与工具权限 `identity.py`[L2]** — `MINIAGENT_WEB_USERS="alice:token1:admin;bob:token2:viewer"` 启用后:请求头 `X-User/X-Token` 鉴权(SSE 用查询参数),viewer 角色经 `ToolPolicy` 拒绝一切写工具(拒绝回调落审计);会话/运行按用户归属,交叉访问 403 + 审计;`/api/audit` 仅管理员。未配置用户表 = 本地单用户全权限,向后兼容。
 
-**4. 沙盒权限 `sandbox.py`[L3 最小版]** — 已知工具/只读属性由当前 ToolRuntime 生成，不再维护第二份易漂移名单。裁决顺序:hardline(`rm -rf /`、mkfs、dd 裸设备等,**yolo 也不放行**)→ 未知工具 fail-closed → 只读放行 → ask/auto/yolo。所有内置路径型文件工具都经过 realpath workdir 围栏；bash 仅固定 cwd、剥离敏感环境变量并做规则裁决，**不是容器/进程级文件系统隔离**。
+**7. 任务账本 `telemetry.py`[L2]** — `TaskLedger` 统一记账:主代理、子代理(delegate 回卷 ContextVar)、压缩摘要(`maybe_compact(on_usage=)`)的 prompt+completion 全部进同一任务预算;`MINIAGENT_TASK_TOKEN_BUDGET`(0=不限)耗尽 → loop 停止启动新步骤并做一次 grace 收尾给出已有结果;`summary()` 回答「一单花了多少、慢在哪一步」;CLI 收尾打印,web 随 run 返回 `cost` 字段。
 
-**5. 记忆 `memory.py`[L2]** — 每个 workdir 独立一份 `MEMORY.md`；会话开始烘焙快照后冻结,会话中 `save_lesson` 追加且下个会话生效。lesson 被规范为单条记录，快照与 `memory_search` 都逐行做 promptware 过滤；超限截断走 tmp+rename。相同 workdir 的会话有意共享项目记忆，不同 workdir 不共享。
+**8. 状态存储 `store.py`[L2]** — 单文件 SQLite(sessions/runs/writes 三表):重启续聊、request_id 幂等、同会话写串行(活跃任务 409)、写操作核对队列(正常完成批量 confirmed,中断保持 open,`/api/writes/<id>` 人工处置 confirmed/rolled_back)、启动时 `recover_interrupted()` 收编崩溃遗留运行。
 
-**6. 技能 `skills.py`[L1]** — 扫描项目 `skills/` 与 workdir `.miniagent/skills/`;frontmatter(name/description)常驻 system prompt 一行索引。正文按需:`skill_view(name)` 工具取全文(三层披露的最小两层)。
+**9. 变更审阅 `changes.py`[M01]** — 任务前快照(文件戳+文本内容缓存),任务后产出 markdown:按文件分组 unified diff(单文件 200 行封顶)、git 仓的基线脏文件单列(「运行前已有改动」与本轮区分)、bash 命令与退出码(从 `[exit code: N]` 解析)、测试摘要(识别 `Ran N tests / OK / FAILED / passed` 行);报告落盘 `.miniagent/changes_report.md`,CLI 一次性模式自动打印,web 随 run 返回。
 
-**7. Hooks `hooks.py`[L2]** — 每个 Agent 从全局配置复制独立 `HookManager`，`on_event` 不会污染其他会话。5 事件:`session_start` / `session_end` / `before_tool` / `after_tool` / `stop`;只有 before_tool 和 stop 可阻断。未知/畸形/权限拒绝的调用不会触发 before_tool。
+**14. MCP 桥 `mcp.py`[M03]** — stdio JSON-RPC 2.0:initialize 握手 → tools/list → 注册为 `mcp__<服务>__<工具>`(前缀隔离防重名);每请求独立超时(默认 30s,读线程+队列跨平台);**只接受只读工具**(工具级 `readOnly` 显式声明优先于服务级;写型外部工具拒绝注册,权限映射 fail-closed);结果复用 50K 落盘治理。测试用 `tests/mcp_fake_server.py` 假服务验证全链路。
 
-**8. ACP `acp.py`[L1]** — 方法:initialize / session/new / session/prompt;未知带 id 方法显式 `-32601`;notification 静默。stdout 只走协议帧,日志全重定向 stderr。
+**15. 计划检查点 `plan.py`[M04]** — goal/steps/pass_criteria 持久化 `.miniagent/plan.json`(tmp+rename 原子写);`plan_status` 输出未完成步骤与**未通过验证**(恢复后优先补验证,不靠模型回忆);工具按需 `register()` 注入,核心注册表默认不变。
 
-**9. 会话持久化 `session.py`[L2]** — 每条消息/事件一行 JSON；压缩与溢出自愈事件携带替换后的消息快照，resume 按事件顺序恢复。会话文件名用独占创建避免同秒并发碰撞；坏行跳过，TTL 默认 30 天。
+**16. 并行只读子代理 `subagent.py`[M05]** — `run_parallel_readonly()`:每个子代理强制 viewer `ToolPolicy`(禁止一切写工具)+ 独立上下文/步数 + 报告 4K 截断,3 并发上限(任务数≤10);用量回卷同一任务账本。有意不做独立工作区与写入合并——那是并行写需求的下一级演化。
 
-**10. 子代理 `subagent.py`[L1]** — `delegate_task` 派生全新 Agent 实例:独立 messages / ToolRuntime / HookManager / transcript / 预算 / stop 闩锁。父压缩碰不到子上下文，只回传最终文本(≤10K)。为了能操作同一项目，子代理**有意共享 workdir 与该目录的项目记忆/文件**；这不是文件写入隔离。
-
-**11. LLM 客户端 `llm.py`[L2]** — OpenAI 兼容 chat;`enable_thinking:false`(qwen3 系必须);429/5xx/超时指数退避 ×2 上限 30s + 20% 抖动 + 尊重 Retry-After,最多 5 次;上下文溢出错误→force=True 强制压缩后重试,连续 3 次放弃;arguments JSON 解析失败标记会作为工具错误回填，而不会调用 hook/handler。
-
-**12. CLI `cli.py`[L1]** — 交互/一次性/ask 三形态;`/exit` `/model <模型名>` `/memory` `/compact`;`--resume` 重放;`--cleanup-days`;启动即 stdout/stderr reconfigure utf-8(Windows GBK 修复)。
-
-**13. Web `web.py`[L1]** — 每个请求生成独立 workdir；默认并发闸为 1。HTTP 超时只能放弃等待，不能安全杀死 Python 工作线程，因此闸门会保持占用到后台任务真实结束，避免超时任务与新任务重叠。
-
-## 每模块工作流(分层表)
-
-| 模块 | 层 | 输入 | 输出 | 处理(关键步骤) |
-|---|---|---|---|---|
-| loop | 主管 | messages(上轮) | 最终文本/新 messages | ① preflight 压缩检查→② llm.chat→③ 有 tool_calls?→裁决链→执行→append→回①;无→终止 |
-| context | 治理 | messages + MAX_CONTEXT | 压缩后 messages | ① chars/4 估算→② >85%? 否=原样返回(缓存安全)→③ head=system+首 user 定界→④ tail 倒走 ≤20% 预算、不切协议对→⑤ 中段 LLM 摘要+免疫包裹→⑥ 失败 fail-open |
-| tools | 执行 | tool_calls(name+args) | result 消息(或落盘路径) | ① 实例注册表查名→② required/类型/额外参数校验→③ sandbox→before_tool→handler→after_tool→④ >50K 落盘 |
-| sandbox | 裁决 | 已注册 tool+args+模式 | 允许/询问/拒绝 | ① 注册表同源名单→② hardline→③ 只读/ask/auto/yolo→④ 路径工具 realpath 围栏；bash 仅规则裁决+环境剥离 |
-| hooks | 事件 | 5 事件 payload | 放行/veto | ① 查回调表→② 进程外 hook:子进程+stdin JSON→③ 30s 强杀→④ stdout 裁决;stop 事件:一次性闩锁防永续 |
-| memory | 会话边界 | MEMORY.md(磁盘) | system 尾部快照/追加结果 | session_start:① 读文件→② 逐行注入安检→③ 烘焙 system 后冻结;会话中:save_lesson→UTC provenance 追加;超限→tmp+rename 截断 |
-| skills | 按需 | skills/ 目录 | 索引行/skill 正文 | ① 扫描 frontmatter→② name+description 一行进 system(常驻)→③ skill_view(name) 按需取正文 |
-| subagent | 派生 | task 描述 | distill 报告(≤10K) | ① 全新 Agent 实例(独立 messages/transcript/预算 30)→② 同前缀 system(暖缓存)→③ 子代理独立 mini-loop→④ 最终文本截断回传,过程不进主线 |
-| session | 持久 | 消息/压缩事件 | JSONL 一行 | ① append→② compact/overflow 快照替换旧上下文→③ resume 顺序重放,坏行跳过→④ TTL 清理 |
-| llm | 通信 | messages+tools schema | resp(content+tool_calls+usage) | ① enable_thinking:false→② 429/5xx 指数退避≤5→③ 溢出错误→强制压缩重试≤3→④ arguments 解析失败降级 error 标记→⑤ usage 账本累加 |
-| acp | 表面 | stdin JSON-RPC 帧 | stdout 协议帧 | ① 每行一帧解析→② initialize/session_new/session_prompt 分发→③ 未知带 id→-32601→④ notification 静默;日志全走 stderr |
-| cli | 表面 | argv/交互输入 | Agent 调用 | ① utf-8 reconfigure→② 形态分派(交互/一次性/--resume/--cleanup-days/--acp)→③ 交互命令 /model /memory /compact /exit |
+其余模块详述与历史验证见[完整技术报告](docs/miniagent_report_full.pdf);沙盒/记忆/技能/Hooks/ACP/会话等 13 个原模块的设计不变。
 
 ## 验证证据(本次回归 + 原仓库历史记录)
 
 | 验证 | 结果 |
 |---|---|
-| 本次离线模块回归(FakeLLM/Mock,覆盖 13 个模块) | **57/57 OK**(本机 + dev-server Docker) |
+| 本次离线模块回归(FakeLLM/Mock,覆盖 21 个模块) | **90/90 OK** |
+| 本次端到端回归(取消/重启恢复/幂等/权限/写核对) | **4/4 OK**(`tests/test_e2e.py`) |
+| MCP 桥全链路(假 stdio 服务:发现/前缀/调用/写型拒绝) | 通过 |
+| 流式三验收(参数拼装执行/流中取消/半截参数不执行) | 通过 |
+| 任务预算硬墙(耗尽→grace 收尾给已有结果) | 通过 |
+| 变更审阅(新增/修改/删除/退出码/测试摘要/基线区分) | 通过 |
 | 本次在线模型回归 | 未运行：dev-server 未配置 `MINIAGENT_API_KEY`；未借用其他项目密钥 |
 | 现场写项目 taskcli(待办 CLI) | 18 tests OK,agent 自愈空 JSON bug 并沉淀教训 |
 | Docker 内现场写项目 expense-cli | 15 tests OK,干净容器复跑一致 |
@@ -164,25 +220,28 @@ A 组 3 个编译类任务 + B 组 5 个复杂编程任务 + C 组 5 用户×20 
 | P5 | 优先级队列+SQLite 持久化(15 测试) | 通过 | 崩溃恢复顺序不变;重试 3 次入死信;backoff 生效 |
 | X1 | 5 用户×20 轮并发,MAX_CONTEXT=12000 强制压缩 | **100/100 轮 exit 0** | 总墙钟 99s;暴露 4 项真实问题(详见报告 §7) |
 
-历史压测记录了跨进程 resume 丢失压缩摘要、长会话成本爬升、压缩摘要粒度、小窗口抖动等问题；其中 resume 丢失压缩摘要已在本次修复，其余分析保留在[完整报告 §7](docs/miniagent_report_full.pdf)。
+历史压测记录了跨进程 resume 丢失压缩摘要、长会话成本爬升、压缩摘要粒度、小窗口抖动等问题；其中 resume 丢失压缩摘要已修复，其余分析保留在[完整报告 §7](docs/miniagent_report_full.pdf)。
 
 ## 四 way 对照:miniagent vs kimi-code vs dsh(DeepSeek) vs Hermes
 
 | 模块 | miniagent | kimi-code | dsh (DeepSeek) | Hermes |
 |---|---|---|---|---|
-| 主循环 | while 三行语义+预算硬墙 | turn/step 队列+错误处理器插件链 | 全仓唯一具体循环(loop-agent);取消与静止是一等公民 | 预算驱动 while+refund 记账 |
-| 上下文 | 单层估算 85%+头尾保留 | 双层计量(锚点实测+估算)+阻塞式 job | 三层装配线;上下文预算守门人独立成模块 | 四阶段压缩+三重反抖动+压缩锁 |
-| 工具 | 字典注册表+结果治理 | 三层折叠+双 policy 正交 | 插件即工具;268 子包按 50 功能域组装 | AST 自动发现+足迹 6 级阶梯 |
-| 沙盒 | hardline+去混淆+三分级(进程内) | 12 节静态权限链(进程内,微秒级) | 进程级文件效果沙盒+E2B 远程执行世界 | 8 层纵深+Smart Approval+网络出口隔离 |
+| 主循环 | while 三行语义+预算硬墙+取消检查点 | turn/step 队列+错误处理器插件链 | 全仓唯一具体循环(loop-agent);取消与静止是一等公民 | 预算驱动 while+refund 记账 |
+| 取消/生命周期 | CancelToken 协作式+三检查点+状态机 | — | 取消一等公民 | — |
+| 上下文 | 单层估算 85%+头尾保留+压缩入账 | 双层计量(锚点实测+估算)+阻塞式 job | 三层装配线;上下文预算守门人独立成模块 | 四阶段压缩+三重反抖动+压缩锁 |
+| 工具 | 字典注册表+结果治理+结构化结果契约 | 三层折叠+双 policy 正交 | 插件即工具;268 子包按 50 功能域组装 | AST 自动发现+足迹 6 级阶梯 |
+| 沙盒 | hardline+去混淆+三分级+角色策略(进程内) | 12 节静态权限链(进程内,微秒级) | 进程级文件效果沙盒+E2B 远程执行世界 | 8 层纵深+Smart Approval+网络出口隔离 |
 | 记忆 | MEMORY.md 冻结快照+安检 | 无跨会话记忆(有意) | 无 memory 模块(有意):日志即记忆 | 双路注入+fork 巩固+漂移检测 |
 | 技能 | frontmatter 两层披露 | 双路激活+wire 记账 | 三件套+Provider 契约+双层注册表 | 纯文档契约+紧/松双闭环 curator |
-| 子代理 | delegate_task 单点派生 | 扁平子代理+swarm 限速 | 编排层独立成章:6 provider+Workflow 引擎+Ralph | fork 5 重隔离 |
-| 持久化 | JSONL 追加重放 | wire.jsonl 事件溯源 | SessionEvent 日志,"logged" 不变量 | SQLite 双 FTS5+软删归档 |
+| 子代理 | delegate_task 单点派生+并行只读调查 | 扁平子代理+swarm 限速 | 编排层独立成章:6 provider+Workflow 引擎+Ralph | fork 5 重隔离 |
+| 持久化 | JSONL 追加重放+SQLite 状态/幂等/写核对 | wire.jsonl 事件溯源 | SessionEvent 日志,"logged" 不变量 | SQLite 双 FTS5+软删归档 |
+| 预算/观测 | 任务级账本(主/子/压缩同预算)+耗时分解 | 预算 ledger | — | 预算驱动+refund |
+| 外部工具 | MCP stdio 只读桥(前缀隔离) | — | Provider 契约 | — |
 | **设计理念** | **最小完备,痛了再加** | 确定性优先,用户在场 | 归约主义:拒绝新状态容器 | 纵深防御,无人值守 |
 
 **三点结构性观察**:① 记忆的四种答案是四方分歧最大的地方 — miniagent 平文件快照 / kimi 干脆不要 / dsh 用"没有 memory 模块"这个否定本身作答案(日志即记忆)/ Hermes 上双路注入+巩固流水线;② 沙盒的进程边界是第二个分水岭:miniagent/kimi 在进程内做规则裁决(快但同进程),dsh/Hermes 把执行推到进程级沙盒(慢一档但爆炸半径小一档);③ 插件化的代价在 dsh 上可见:268 子包换来可整包替换的 loop,miniagent 的单包是刻意的反面选择。
 
-**什么时候选谁**:miniagent 教学与二次开发基座,每个模块一眼看完;能力缺口(流式、swarm 调度、反抖动、MCP)是有意留白。kimi-code 型有人盯着的编程 CLI,延迟与确定性优先。Hermes 型无人值守多表面平台,安全边界与状态可恢复优先,代价是数倍代码量。
+**什么时候选谁**:miniagent 教学与二次开发基座,每个模块一眼看完;基础能力缺口(反抖动、swarm 写合并、写型 MCP、Smart Approval)是有意留白。kimi-code 型有人盯着的编程 CLI,延迟与确定性优先。Hermes 型无人值守多表面平台,安全边界与状态可恢复优先,代价是数倍代码量。
 
 ## 安装
 
@@ -205,7 +264,11 @@ API key 只走环境变量,绝不进代码与镜像。
 | `MINIAGENT_MAX_STEPS` | 每 turn 步数预算 | 60 |
 | `MINIAGENT_SUBAGENT_MAX_STEPS` | 子代理独立步数预算 | 30 |
 | `MINIAGENT_MAX_INPUT_CHARS` | 入口最大输入字符(超限拒) | 200000 |
+| `MINIAGENT_TASK_TOKEN_BUDGET` | 任务级 token 预算(0=不限;耗尽 grace 收尾) | 0 |
+| `MINIAGENT_LLM_STREAM` | web 是否启用流式(不支持时自动降级) | 1 |
 | `MINIAGENT_WEB_PORT` / `_TIMEOUT` / `_CONCURRENCY` / `_ROOT` | Web 表面层参数 | 19120 / 600 / 1 / 临时目录 |
+| `MINIAGENT_WEB_USERS` | 用户表 `名:令牌:角色;…`(空=本地单用户) | 空 |
+| `MINIAGENT_WEB_RUN_DEADLINE` | 运行截止秒数(超时软取消,0=不限) | 0 |
 
 ## 用法
 
@@ -213,7 +276,7 @@ API key 只走环境变量,绝不进代码与镜像。
 # 交互模式(/model qwen-max 切换当前会话模型; /exit 退出)
 python -m miniagent --workdir /path/to/project
 
-# 一次性任务
+# 一次性任务(结束自动打印变更审阅报告 + 任务账本摘要)
 python -m miniagent --workdir ./proj --permission auto --task "创建 utils.py 并写好 unittest"
 
 # 恢复会话(重放 transcript 继续)
@@ -226,17 +289,34 @@ docker run --rm -v /tmp/ws:/workspace -e MINIAGENT_API_KEY=$KEY miniagent:latest
 # ACP 宿主(stdout 只走协议帧,日志全在 stderr)
 python -m miniagent --acp
 
-# Web 表面层(HTTP 查询表单,并发闸+超时+每请求独立 workdir)
+# Web 表面层(运行/取消/续聊/幂等/流式/审计/核对队列)
 python -m miniagent.web
 
-# 测试(57 个离线测试,FakeLLM/Mock 不触网)
+# 测试(90 个离线模块测试 + 4 个端到端回归,FakeLLM/Mock 不触网)
 python tests/test_all.py
+python tests/test_e2e.py
+
+# MCP 桥(把一个只读 stdio MCP 服务接入工具注册表)
+python -c "from miniagent import mcp; print(mcp.bridge('python svc.py', 'demo').register())"
 
 # DashScope 在线回归：预先在环境中设置 MINIAGENT_API_KEY_1…_4。
 # 每个已设置的 key 会有 5 个并发 CLI 会话，轮换 qwen-max、
 # qwen3.6-plus、qwen-3.6-flash；测试不会打印或保存 key。
 python scripts/verify_dashscope_concurrency.py
 ```
+
+### Web API 一览
+
+| 端点 | 说明 |
+|---|---|
+| `POST /api/run` | 启动任务:`{"text", "session_id"?, "request_id"?}` → `{run_id, session_id}` |
+| `GET /api/run/<id>` | 任务状态(结果/用量/工具轨迹/cost 分解/变更报告) |
+| `GET /api/run/<id>/tail?from=N` | 流式文本增量(轮询拉取) |
+| `POST /api/cancel/<id>` | 请求取消(协作式:当前操作收尾后生效) |
+| `GET /api/sessions` | 当前用户会话列表(重启后可续聊) |
+| `GET /api/writes` / `POST /api/writes/<id>` | 写操作核对队列查看/处置(confirmed/rolled_back) |
+| `GET /api/audit` | 审计尾部(仅本地/管理员) |
+| `POST /api/query` | 旧同步接口(保留兼容) |
 
 ## 扩展点
 
@@ -245,6 +325,8 @@ python scripts/verify_dashscope_concurrency.py
 | 自定义技能 | `skills/<name>/SKILL.md` | frontmatter 写 name/description,正文即操作手册 |
 | 进程外 hook | `.miniagent/hooks.d/<event>_*.py` | stdin 收 JSON;stdout 打印 `{"decision":"block"}` 即阻断 |
 | 新工具 | `tools.py` | `@tool` 装饰器在 Agent 创建前注册；schema/只读属性自动进入 ToolRuntime 与 sandbox |
+| MCP 外部工具 | `mcp.py` | `mcp.bridge(cmd, name).register()`;只读映射+前缀隔离 |
+| 计划/并行工具 | `plan.register()` / `subagent.register_parallel()` | 按需注入,核心注册表默认不变 |
 
 ### 工具注册与调用顺序
 
@@ -263,14 +345,15 @@ def add_numbers(left: int, right: int) -> str:
     return str(left + right)
 ```
 
-注册必须在创建 `Agent` 前完成；Agent 随后冻结 schema/handler/readonly 快照。调用按“解析错误/注册表/参数校验 → sandbox → before_tool → handler → after_tool → 结果治理”执行。重复名、非法名和非 object schema 在注册时直接报错；运行中新增工具只对之后创建的 Agent 生效。
+注册必须在创建 `Agent` 前完成；Agent 随后冻结 schema/handler/readonly 快照。调用按“解析错误/注册表/参数校验 → sandbox → 角色策略 → before_tool → 取消检查 → handler → after_tool → 结果治理”执行,每条路径产出结构化 `ToolResult`。重复名、非法名和非 object schema 在注册时直接报错；运行中新增工具只对之后创建的 Agent 生效。
 
 ## 已知边界(有意不修,对应演化阶梯)
 
+- 非流式模式下在途 LLM 请求不可中断(流式已可;关流式的强中断需进程级沙盒)
 - 极小窗口压缩 thrash(第 6 级反抖动三件套,真实长会话逼近 30 万窗口时加)
-- LLM 非流式(第 1 级流式解析,交互体验成瓶颈时加)
-- 无并发子代理调度 swarm(第 5 级,并行探索需求出现时加)
-- 无 MCP 外部工具桥接(第 8 级)
+- `store.py` 面向单进程多线程;跨机多写是上一级演化
+- MCP 桥只接受只读工具;写型外部工具与订阅类能力未做
+- 并行子代理不做独立工作区与写入合并(只放开只读调查)
 - 无 LLM 兜底裁决 Smart Approval(第 10 级,无人值守部署时加)
 - bash 不是 OS 级沙盒；无人值守运行应放进容器/E2B 等进程隔离环境
 - 同一 workdir 的父/子代理有意共享项目文件和 `MEMORY.md`；隔离的是上下文与运行时绑定
@@ -278,24 +361,32 @@ def add_numbers(left: int, right: int) -> str:
 ## 项目结构
 
 ```
-miniagent/          # 13 个模块,每个 = 一个文件 = 一章的最小设计
-├── loop.py         # 窄腰核心:while ask→act→append
-├── context.py      # preflight 压缩
-├── tools.py        # 实例级 ToolRuntime + 11 工具注册表
-├── sandbox.py      # 注册表同源裁决链
-├── hooks.py        # 实例级 HookManager + 5 事件
-├── memory.py       # MEMORY.md 冻结快照
-├── skills.py       # 技能索引
-├── subagent.py     # delegate_task
-├── session.py      # JSONL transcript + 压缩快照重放
-├── llm.py          # OpenAI 兼容客户端
-├── acp.py          # JSON-RPC 宿主
-├── cli.py          # 终端表面
-└── web.py          # HTTP 表面
+miniagent/          # 21 个模块,每个 = 一个文件 = 一个最小设计
+├── loop.py         # 窄腰核心:while ask→act→append + 取消/预算检查点(374 行)
+├── context.py      # preflight 压缩 + 压缩用量入账(165 行)
+├── tools.py        # 实例级 ToolRuntime + 11 工具 + 结构化执行(401 行)
+├── results.py      # 工具结果契约:str 子类 + 错误分类(150 行)
+├── runstate.py     # 运行状态机 + CancelToken + Deadline(79 行)
+├── identity.py     # 用户/角色 ToolPolicy + 审计(149 行)
+├── telemetry.py    # 任务级预算账本(118 行)
+├── store.py        # SQLite 会话/运行/写核对(211 行)
+├── changes.py      # 变更审阅与验证报告(219 行)
+├── sandbox.py      # 注册表同源裁决链(120 行)
+├── hooks.py        # 实例级 HookManager + 5 事件(166 行)
+├── memory.py       # MEMORY.md 冻结快照(103 行)
+├── skills.py       # 技能索引(86 行)
+├── subagent.py     # delegate_task + 并行只读调查(126 行)
+├── mcp.py          # MCP stdio 只读桥(236 行)
+├── plan.py         # 长任务计划检查点(182 行)
+├── session.py      # JSONL transcript + 压缩快照重放(130 行)
+├── llm.py          # OpenAI 兼容客户端 + SSE 流式(207 行)
+├── acp.py          # JSON-RPC 宿主(104 行)
+├── cli.py          # 终端表面 + 变更报告(147 行)
+└── web.py          # HTTP 表面:运行/取消/续聊/幂等/流式(607 行)
 docs/               # 完整报告 PDF + 工程问答 PDF
 skills/             # 内置技能(commit / py-test)
 hooks.d/            # 示例进程外 hook
-tests/              # 57 个离线模块/隔离回归测试
+tests/              # 90 个离线模块测试 + 4 个端到端回归 + 假 MCP 服务
 report/             # 报告源文件(XeLaTeX + HTML)
 ```
 
