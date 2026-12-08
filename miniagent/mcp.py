@@ -164,6 +164,9 @@ class MCPBridge:
                 self._proc.wait(timeout=3)
             except Exception:
                 self._proc.kill()
+                self._proc.wait()
+            finally:
+                self._proc.stdout.close()
             self._proc = None
 
     # ---- 注册进 tools.REGISTRY ----

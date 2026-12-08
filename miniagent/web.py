@@ -580,8 +580,6 @@ class Handler(BaseHTTPRequestHandler):
                         "queue_full": 503}.get(admission.reason, 429)
                 return self._json(code, {"ok": False, "error": admission.detail,
                                          "reason": admission.reason})
-            _STORE.record_event(run_id, "run.queued", user=user.name,
-                                session_id=sid, queued_ahead=admission.queued_ahead)
             _AUDIT.append("run_start", user=user.name, run_id=run_id,
                           roles=sorted(user.roles), text_len=len(text),
                           session_id=sid, turn=turn,
@@ -620,7 +618,9 @@ class Handler(BaseHTTPRequestHandler):
         if run.status in ("done", "error", "cancelled"):
             return self._json(409, {"ok": False,
                                     "error": f"任务已结束（{run.status}），请发起新任务"})
-        run.steer.send(text[:4000])
+        if not run.steer.send(text[:4000]):
+            return self._json(409, {"ok": False, "reason": "steer_closed",
+                                    "error": "本轮指导窗口已关闭"})
         _STORE.record_event(run_id, "run.steered", preview=text[:200])
         _AUDIT.append("run_steer", user=user.name, run_id=run_id,
                       text_len=len(text))
